@@ -845,6 +845,21 @@
       box-shadow: 0 10px 24px rgba(0, 0, 0, 0.6);
     }
     #toast.show { opacity: 1; }
+
+    #afk-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 999;
+      background: #060911;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      gap: 12px;
+    }
+    #afk-screen.active { display: flex; }
   </style>
 </head>
 <body>
@@ -869,6 +884,15 @@
 
   <div id="streak-banner"></div>
   <div id="toast"></div>
+
+  <div id="afk-screen">
+    <div style="font-size:38px;">⏱️</div>
+    <div style="font-size:20px; font-weight:900; color:#f87171;">5 DAKİKA AFK KALDIN</div>
+    <p style="font-size:13px; color:#94a3b8; max-width:340px; line-height:1.5;">
+      Sunucu yoğunluğunu korumak için oturumun sonlandırıldı ve oyun kapatıldı.
+    </p>
+    <button onclick="location.reload()" class="cs2-play-btn" style="max-width:240px; margin-top:6px;" type="button">TEKRAR BAĞLAN</button>
+  </div>
 
   <!-- CS2 Main Menu -->
   <div id="lobby-modal">
@@ -1134,7 +1158,16 @@
         .then((r) => r.json())
         .then((data) => {
           const now = Date.now();
-          const list = data ? Object.values(data).filter((p) => p && (now - (p.ts || 0) < 10000)) : [];
+          const list = [];
+          Object.entries(data || {}).forEach(([id, p]) => {
+            if (!p) return;
+            const age = now - (p.ts || 0);
+            if (age > 20000) {
+              fetch(`${RTDB_URL}/${SERVER_PATH}/players/${id}.json`, { method: 'DELETE' }).catch(() => {});
+            } else if (id !== localPlayerId && age < 9000 && age > -60000) {
+              list.push(p);
+            }
+          });
           document.getElementById('fb-status').textContent = `DE_DUST2 • TEK LOBİ (${list.length} OYUNCU)`;
           const menuLb = document.getElementById('menu-lb-list');
           if (list.length === 0) {
@@ -1306,15 +1339,26 @@
     let sharedMats = {};
 
     const DUST2_SPAWNS = [
-      new THREE.Vector3(0, 3.2, 40),
-      new THREE.Vector3(-4, 1.7, -36),
-      new THREE.Vector3(28, 3.5, -28),
-      new THREE.Vector3(-30, 1.7, -28),
-      new THREE.Vector3(32, 1.7, 14),
-      new THREE.Vector3(-28, 1.7, 14),
-      new THREE.Vector3(0, 1.7, 10),
-      new THREE.Vector3(14, 3.5, -8)
+      new THREE.Vector3(0, 3.2, 39),      // T-Spawn Terrace (Wide Open)
+      new THREE.Vector3(-6, 1.7, -37),    // CT-Spawn (Wide Open)
+      new THREE.Vector3(35, 3.5, -22),    // A-Site Platform (Wide Open)
+      new THREE.Vector3(-24, 1.7, -34),   // B-Site (Wide Open)
+      new THREE.Vector3(31, 1.7, 3),      // A-Long (Wide Open)
+      new THREE.Vector3(-35, 1.7, 19),    // Upper B-Tunnels (Clear of Crate!)
+      new THREE.Vector3(0, 1.7, 12),      // Mid (Wide Open)
+      new THREE.Vector3(14, 3.5, -6)      // Short A / Catwalk (Wide Open)
     ];
+
+    function findSafeSpawn() {
+      const shuffled = [...DUST2_SPAWNS].sort(() => Math.random() - 0.5);
+      for (const sp of shuffled) {
+        const fy = getFloorHeight(sp.x, sp.z);
+        if (!collidesAt(sp.x, fy, sp.z, 0.85)) {
+          return new THREE.Vector3(sp.x, fy + 1.7, sp.z);
+        }
+      }
+      return new THREE.Vector3(0, getFloorHeight(0, 39) + 1.7, 39);
+    }
 
     const state = {
       running: false,
@@ -2063,7 +2107,7 @@
         };
         selectWeapon(state.secondaryId);
       }
-      const sp = DUST2_SPAWNS[Math.floor(Math.random() * DUST2_SPAWNS.length)];
+      const sp = findSafeSpawn();
       state.pos.copy(sp);
       state.yaw = Math.random() * Math.PI * 2;
       state.pitch = 0;
@@ -2208,15 +2252,28 @@
 
     function applyPlayersSnapshot(data) {
       const localNow = performance.now();
+      const wallNow = Date.now();
       const activeIds = new Set();
 
       Object.entries(data || {}).forEach(([id, p]) => {
         if (!p || id === localPlayerId) return;
-        const prev = remoteActivity[id];
-        if (!prev || prev.hb !== p.hb) {
-          remoteActivity[id] = { hb: p.hb, seenAt: localNow };
+        const ageMs = wallNow - (p.ts || 0);
+        // Auto-delete stale crashed sessions from Firebase so zero ghosts ever remain
+        if (ageMs > 20000) {
+          fetch(`${RTDB_URL}/${SERVER_PATH}/players/${id}.json`, { method: 'DELETE' }).catch(() => {});
+          return;
         }
-        if (localNow - remoteActivity[id].seenAt < 8000) {
+        if (ageMs > 10000) return;
+
+        const prev = remoteActivity[id];
+        if (!prev) {
+          // On first sight, only confirm immediately if timestamp is fresh (<3.5s); otherwise wait for live hb tick
+          remoteActivity[id] = { hb: p.hb, seenAt: localNow, confirmed: (ageMs < 3500 && ageMs > -60000) };
+        } else if (prev.hb !== p.hb) {
+          remoteActivity[id] = { hb: p.hb, seenAt: localNow, confirmed: true };
+        }
+
+        if (remoteActivity[id].confirmed && (localNow - remoteActivity[id].seenAt < 6500)) {
           activeIds.add(id);
           const wId = p.weaponId || 'glock';
           const hp = p.hp ?? 100;
@@ -2536,6 +2593,7 @@
 
     let lastTime = performance.now();
     function animate(now) {
+      if (afkShutdown) return;
       requestAnimationFrame(animate);
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
@@ -2656,14 +2714,92 @@
       renderer.render(scene, camera);
     }
 
+    // =========================================================
+    // 10. 5-MINUTE AFK AUTO-SHUTDOWN & CLEAN DISCONNECT
+    // =========================================================
+    let pollTimer = null;
+    let afkTimer = null;
+    let lastActivityTime = performance.now();
+    let afkWarned = false;
+    let afkShutdown = false;
+
+    function markActivity() {
+      lastActivityTime = performance.now();
+      afkWarned = false;
+    }
+
+    ['touchstart', 'touchmove', 'mousedown', 'keydown', 'pointerdown'].forEach((evt) => {
+      window.addEventListener(evt, markActivity, { passive: true });
+    });
+
+    function removeSelfFromServer() {
+      if (fbDb) {
+        try { fbDb.ref(`${SERVER_PATH}/players/${localPlayerId}`).remove(); } catch (e) {}
+      }
+      fetch(`${RTDB_URL}/${SERVER_PATH}/players/${localPlayerId}.json`, { method: 'DELETE', keepalive: true }).catch(() => {});
+    }
+
+    function triggerAfkShutdown() {
+      afkShutdown = true;
+      state.running = false;
+      state.firing = false;
+      if (pollTimer) clearInterval(pollTimer);
+      if (afkTimer) clearInterval(afkTimer);
+      removeSelfFromServer();
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      document.getElementById('hud').classList.remove('active');
+      document.getElementById('shop-modal').classList.add('hidden');
+      document.getElementById('score-modal').classList.add('hidden');
+      document.getElementById('afk-screen').classList.add('active');
+      try { window.close(); } catch (e) {}
+    }
+
     window.onload = () => {
       initFirebase();
       initThree();
       initControls();
 
-      bindTap(document.getElementById('btn-start-game'), () => {
+      let joining = false;
+      bindTap(document.getElementById('btn-start-game'), async () => {
+        if (joining) return;
+        const nameInput = document.getElementById('player-name');
+        const chosenName = (nameInput.value || '').trim();
+        if (chosenName.length < 2) {
+          showToast('Lütfen en az 2 harfli bir oyuncu adı yaz!');
+          nameInput.focus();
+          return;
+        }
+
+        joining = true;
+        const playBtn = document.getElementById('btn-start-game');
+        playBtn.textContent = 'İSİM KONTROL EDİLİYOR...';
+
+        // Check for duplicate active name in single global lobby
+        try {
+          const res = await fetch(`${RTDB_URL}/${SERVER_PATH}/players.json`);
+          const data = await res.json();
+          const now = Date.now();
+          const lower = chosenName.toLowerCase();
+          const taken = Object.entries(data || {}).some(([id, p]) => {
+            if (!p || id === localPlayerId) return false;
+            const age = now - (p.ts || 0);
+            return age < 10000 && (p.name || '').trim().toLowerCase() === lower;
+          });
+          if (taken) {
+            showToast('Bu isim şu an oyunda kullanılıyor! Başka bir isim seç.');
+            playBtn.textContent = 'OYNA (YATAY TAM EKRAN)';
+            joining = false;
+            nameInput.focus();
+            return;
+          }
+        } catch (e) {}
+
+        playBtn.textContent = 'OYNA (YATAY TAM EKRAN)';
+        joining = false;
+
         Sound.init();
-        state.name = (document.getElementById('player-name').value || 'Komando').trim();
+        state.name = chosenName;
+        markActivity();
         document.getElementById('lobby-modal').classList.add('hidden');
         document.getElementById('hud').classList.add('active');
         if (document.documentElement.requestFullscreen) {
@@ -2676,14 +2812,31 @@
         if (fbDb) {
           try { fbDb.ref(`${SERVER_PATH}/players/${localPlayerId}`).onDisconnect().remove(); } catch (e) {}
         }
-        setInterval(pollServerState, 180);
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = setInterval(pollServerState, 180);
         pollServerState();
+
+        // 5-Minute AFK Watchdog
+        if (afkTimer) clearInterval(afkTimer);
+        afkTimer = setInterval(() => {
+          if (!state.running) return;
+          const idleMs = performance.now() - lastActivityTime;
+          if (idleMs >= 300000) {
+            triggerAfkShutdown();
+          } else if (idleMs >= 270000 && !afkWarned) {
+            afkWarned = true;
+            showToast('⚠️ 30 sn içinde hareket etmezsen AFK nedeniyle oyun kapanacak!');
+          }
+        }, 1000);
+
         updateHUD();
         showToast('Glock-18 & $800 ile başladın • Mağazadan silah al!');
       });
 
-      window.addEventListener('beforeunload', () => {
-        fetch(`${RTDB_URL}/${SERVER_PATH}/players/${localPlayerId}.json`, { method: 'DELETE', keepalive: true }).catch(() => {});
+      window.addEventListener('beforeunload', removeSelfFromServer);
+      window.addEventListener('pagehide', removeSelfFromServer);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden && state.running) removeSelfFromServer();
       });
 
       requestAnimationFrame(animate);
